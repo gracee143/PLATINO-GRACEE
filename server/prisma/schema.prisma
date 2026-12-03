@@ -1,0 +1,339 @@
+// CHMSU Student Information and Records Management with Requirements Validation System
+// All database access goes through Prisma. Enumerations are stored as strings so the
+// schema stays portable: switching to MySQL/PostgreSQL only requires changing the
+// datasource provider and DATABASE_URL, then regenerating migrations.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Accounts for all roles: ADMIN | REGISTRAR | FACULTY | STUDENT
+model User {
+  id                  Int       @id @default(autoincrement())
+  email               String    @unique
+  passwordHash        String
+  firstName           String
+  lastName            String
+  role                String
+  active              Boolean   @default(true)
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  privacyAcceptedAt   DateTime?
+  mustChangePassword  Boolean   @default(false)
+  tokenVersion        Int       @default(0)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  student            Student?             @relation("StudentAccount")
+  facultyAssignments FacultyAssignment[]
+  notifications      Notification[]
+  auditLogs          AuditLog[]
+  verifiedItems      StudentRequirement[] @relation("VerifiedBy")
+  uploadedDocuments  Document[]           @relation("UploadedBy")
+  resolvedFlags      ValidationFlag[]     @relation("ResolvedBy")
+  statusChanges      StatusHistory[]      @relation("ChangedBy")
+  validationRuns     ValidationRun[]      @relation("TriggeredBy")
+  duplicateReviews   DuplicateReview[]    @relation("DecidedBy")
+
+  @@index([role])
+}
+
+model Campus {
+  id        Int               @id @default(autoincrement())
+  code      String            @unique
+  name      String            @unique
+  location  String?
+  active    Boolean           @default(true)
+  offerings ProgramOffering[]
+  students  Student[]
+}
+
+model Program {
+  id                 Int                 @id @default(autoincrement())
+  code               String              @unique
+  name               String
+  college            String?
+  durationYears      Int                 @default(4)
+  active             Boolean             @default(true)
+  offerings          ProgramOffering[]
+  students           Student[]
+  facultyAssignments FacultyAssignment[]
+}
+
+/// Which campus offers which program (used by the campus/program consistency rule)
+model ProgramOffering {
+  id        Int     @id @default(autoincrement())
+  programId Int
+  program   Program @relation(fields: [programId], references: [id], onDelete: Cascade)
+  campusId  Int
+  campus    Campus  @relation(fields: [campusId], references: [id], onDelete: Cascade)
+
+  @@unique([programId, campusId])
+}
+
+/// Student record. studentNumber is intentionally NOT unique at the database level so that
+/// legacy/imported records with conflicting numbers can be stored and flagged by validation.
+model Student {
+  id                   Int       @id @default(autoincrement())
+  studentNumber        String
+  lastName             String?
+  firstName            String?
+  middleName           String?
+  suffix               String?
+  birthdate            String? // ISO date YYYY-MM-DD
+  sex                  String?
+  civilStatus          String?
+  contactNumber        String?
+  email                String?
+  province             String?
+  city                 String?
+  barangay             String?
+  streetAddress        String?
+  guardianName         String?
+  guardianContact      String?
+  guardianRelationship String?
+  previousSchool       String?
+  programId            Int?
+  program              Program?  @relation(fields: [programId], references: [id])
+  yearLevel            Int?
+  section              String?
+  campusId             Int?
+  campus               Campus?   @relation(fields: [campusId], references: [id])
+  academicYear         String?
+  semester             String?
+  enrollmentType       String // NEW | TRANSFEREE | RETURNEE | CONTINUING
+  enrollmentStatus     String    @default("PENDING")
+  recordStatus         String    @default("INCOMPLETE") // COMPLETE | INCOMPLETE | FOR_VERIFICATION | FLAGGED
+  lastValidatedAt      DateTime?
+  userId               Int?      @unique
+  user                 User?     @relation("StudentAccount", fields: [userId], references: [id], onDelete: SetNull)
+  mergedIntoId         Int?
+  deletedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  requirements  StudentRequirement[]
+  documents     Document[]
+  flags         ValidationFlag[]
+  statusHistory StatusHistory[]
+
+  @@index([studentNumber])
+  @@index([lastName, firstName])
+  @@index([birthdate])
+  @@index([programId])
+  @@index([campusId])
+  @@index([recordStatus])
+  @@index([deletedAt])
+}
+
+/// Catalogue of admission/enrollment requirements.
+/// enrollmentTypes / programIds hold JSON arrays; an empty array means "applies to all".
+model Requirement {
+  id              Int                  @id @default(autoincrement())
+  code            String               @unique
+  name            String
+  description     String?
+  isRequired      Boolean              @default(true)
+  enrollmentTypes String               @default("[]")
+  programIds      String               @default("[]")
+  active          Boolean              @default(true)
+  sortOrder       Int                  @default(0)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  items           StudentRequirement[]
+}
+
+/// Per-student checklist item: PENDING | SUBMITTED | VERIFIED | REJECTED
+model StudentRequirement {
+  id              Int         @id @default(autoincrement())
+  studentId       Int
+  student         Student     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  requirementId   Int
+  requirement     Requirement @relation(fields: [requirementId], references: [id], onDelete: Cascade)
+  status          String      @default("PENDING")
+  rejectionReason String?
+  remarks         String?
+  submittedAt     DateTime?
+  verifiedAt      DateTime?
+  verifiedById    Int?
+  verifiedBy      User?       @relation("VerifiedBy", fields: [verifiedById], references: [id], onDelete: SetNull)
+  updatedAt       DateTime    @updatedAt
+  documents       Document[]
+
+  @@unique([studentId, requirementId])
+}
+
+model Document {
+  id                   Int                @id @default(autoincrement())
+  studentId            Int
+  student              Student            @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  studentRequirementId Int
+  studentRequirement   StudentRequirement @relation(fields: [studentRequirementId], references: [id], onDelete: Cascade)
+  originalName         String
+  storedName           String             @unique
+  mimeType             String
+  size                 Int
+  isCurrent            Boolean            @default(true)
+  uploadedById         Int?
+  uploadedBy           User?              @relation("UploadedBy", fields: [uploadedById], references: [id], onDelete: SetNull)
+  uploadedAt           DateTime           @default(now())
+
+  @@index([studentRequirementId])
+}
+
+/// Configurable validation rule. `type` selects a check implementation; `params` (JSON)
+/// configures it. Category: COMPLETENESS | DUPLICATE | FORMAT | CONSISTENCY.
+/// statusEffect: INCOMPLETE | FOR_VERIFICATION | FLAGGED | ADVISORY.
+model ValidationRule {
+  id               Int              @id @default(autoincrement())
+  code             String           @unique
+  name             String
+  description      String?
+  category         String
+  type             String
+  params           String           @default("{}")
+  severity         String           @default("MEDIUM")
+  statusEffect     String           @default("FLAGGED")
+  messageTemplate  String
+  guidanceTemplate String
+  enrollmentTypes  String           @default("[]")
+  enabled          Boolean          @default(true)
+  sortOrder        Int              @default(0)
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+  flags            ValidationFlag[]
+}
+
+/// A problem found by a rule on a record. status: OPEN | RESOLVED | DISMISSED
+model ValidationFlag {
+  id             Int            @id @default(autoincrement())
+  studentId      Int
+  student        Student        @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  ruleId         Int
+  rule           ValidationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  ruleCode       String
+  fingerprint    String
+  category       String
+  severity       String
+  statusEffect   String
+  message        String
+  guidance       String
+  detail         String         @default("{}")
+  status         String         @default("OPEN")
+  createdAt      DateTime       @default(now())
+  lastSeenAt     DateTime       @default(now())
+  resolvedAt     DateTime?
+  resolvedById   Int?
+  resolvedBy     User?          @relation("ResolvedBy", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolutionNote String?
+
+  @@index([studentId, status])
+  @@index([status, ruleCode])
+  @@index([createdAt])
+  @@index([resolvedAt])
+}
+
+model ValidationRun {
+  id             Int       @id @default(autoincrement())
+  scope          String
+  startedAt      DateTime  @default(now())
+  finishedAt     DateTime?
+  triggeredById  Int?
+  triggeredBy    User?     @relation("TriggeredBy", fields: [triggeredById], references: [id], onDelete: SetNull)
+  recordsChecked Int       @default(0)
+  flagsCreated   Int       @default(0)
+  flagsResolved  Int       @default(0)
+  summary        String    @default("{}")
+}
+
+/// Registrar decision on a duplicate candidate pair (studentAId < studentBId).
+/// decision: NOT_DUPLICATE | MERGED
+model DuplicateReview {
+  id          Int      @id @default(autoincrement())
+  studentAId  Int
+  studentBId  Int
+  decision    String
+  note        String?
+  decidedById Int?
+  decidedBy   User?    @relation("DecidedBy", fields: [decidedById], references: [id], onDelete: SetNull)
+  decidedAt   DateTime @default(now())
+
+  @@unique([studentAId, studentBId])
+}
+
+/// kind: RECORD (computed record status) | ENROLLMENT (enrollment status)
+model StatusHistory {
+  id          Int      @id @default(autoincrement())
+  studentId   Int
+  student     Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  kind        String
+  fromStatus  String?
+  toStatus    String
+  reason      String?
+  changedById Int?
+  changedBy   User?    @relation("ChangedBy", fields: [changedById], references: [id], onDelete: SetNull)
+  changedAt   DateTime @default(now())
+
+  @@index([studentId])
+  @@index([changedAt])
+}
+
+model Notification {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  title     String
+  message   String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
+}
+
+model AuditLog {
+  id         Int      @id @default(autoincrement())
+  userId     Int?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action     String
+  entityType String?
+  entityId   Int?
+  summary    String
+  details    String?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+/// Faculty can view students of the assigned program (and section, if set).
+model FacultyAssignment {
+  id        Int     @id @default(autoincrement())
+  userId    Int
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  programId Int
+  program   Program @relation(fields: [programId], references: [id], onDelete: Cascade)
+  section   String?
+
+  @@index([userId])
+}
+
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model Sequence {
+  key   String @id
+  value Int    @default(0)
+}
